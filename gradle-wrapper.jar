@@ -1,0 +1,328 @@
+package com.danimarca17.sigmaboydebug.modules;
+
+import com.danimarca17.sigmaboydebug.SigmaboyDebugAddon;
+import meteordevelopment.meteorclient.events.render.Render3DEvent;
+import meteordevelopment.meteorclient.events.world.BlockUpdateEvent;
+import meteordevelopment.meteorclient.events.world.ChunkDataEvent;
+import meteordevelopment.meteorclient.renderer.ShapeMode;
+import meteordevelopment.meteorclient.settings.BoolSetting;
+import meteordevelopment.meteorclient.settings.ColorSetting;
+import meteordevelopment.meteorclient.settings.EnumSetting;
+import meteordevelopment.meteorclient.settings.IntSetting;
+import meteordevelopment.meteorclient.settings.Setting;
+import meteordevelopment.meteorclient.settings.SettingGroup;
+import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.utils.Utils;
+import meteordevelopment.meteorclient.utils.render.color.Color;
+import meteordevelopment.meteorclient.utils.render.color.SettingColor;
+import meteordevelopment.orbit.EventHandler;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.RotatedPillarBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.AABB;
+
+import java.util.HashMap;
+import java.util.Map;
+
+public class SusChunkFinder extends Module {
+    private final SettingGroup sgGeneral = settings.getDefaultGroup();
+    private final SettingGroup sgSignals = settings.createGroup("Signals");
+    private final SettingGroup sgRender = settings.createGroup("Render");
+
+    private final Setting<Integer> simulationDistance = sgGeneral.add(new IntSetting.Builder()
+        .name("simulation-distance")
+        .description("Chunk radius around the player to scan and render.")
+        .defaultValue(8)
+        .range(1, 32)
+        .sliderRange(2, 16)
+        .build()
+    );
+
+    private final Setting<Integer> sensitivity = sgGeneral.add(new IntSetting.Builder()
+        .name("sensitivity")
+        .description("Minimum suspicion score required to mark a chunk.")
+        .defaultValue(20)
+        .range(1, 200)
+        .sliderRange(5, 80)
+        .build()
+    );
+
+    private final Setting<Integer> minY = sgGeneral.add(new IntSetting.Builder()
+        .name("min-y")
+        .description("Minimum Y level to scan.")
+        .defaultValue(-64)
+        .range(-64, 320)
+        .sliderRange(-64, 128)
+        .build()
+    );
+
+    private final Setting<Integer> maxY = sgGeneral.add(new IntSetting.Builder()
+        .name("max-y")
+        .description("Maximum Y level to scan.")
+        .defaultValue(320)
+        .range(-64, 320)
+        .sliderRange(-64, 320)
+        .build()
+    );
+
+    private final Setting<Boolean> kelp = sgSignals.add(new BoolSetting.Builder()
+        .name("kelp")
+        .description("Counts kelp growth as a suspicious chunk signal.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> caveVines = sgSignals.add(new BoolSetting.Builder()
+        .name("cave-vines")
+        .description("Counts cave vines as a suspicious chunk signal.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> vines = sgSignals.add(new BoolSetting.Builder()
+        .name("vines")
+        .description("Counts vines as a suspicious chunk signal.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> amethyst = sgSignals.add(new BoolSetting.Builder()
+        .name("amethyst")
+        .description("Counts amethyst clusters and buds as a suspicious chunk signal.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> bamboo = sgSignals.add(new BoolSetting.Builder()
+        .name("bamboo")
+        .description("Counts bamboo growth as a suspicious chunk signal.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> beeNest = sgSignals.add(new BoolSetting.Builder()
+        .name("bee-nest")
+        .description("Counts bee nests and beehives as suspicious chunk signals.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> rotatedDeepslate = sgSignals.add(new BoolSetting.Builder()
+        .name("rotated-deepslate")
+        .description("Counts horizontally rotated deepslate as a suspicious chunk signal.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Integer> alpha = sgRender.add(new IntSetting.Builder()
+        .name("alpha")
+        .description("Fill alpha for marked chunks.")
+        .defaultValue(40)
+        .range(0, 255)
+        .sliderMax(255)
+        .build()
+    );
+
+    private final Setting<ShapeMode> shapeMode = sgRender.add(new EnumSetting.Builder<ShapeMode>()
+        .name("shape-mode")
+        .description("How marked chunks are rendered.")
+        .defaultValue(ShapeMode.Both)
+        .build()
+    );
+
+    private final Setting<Boolean> tracers = sgRender.add(new BoolSetting.Builder()
+        .name("tracers")
+        .description("Draws tracers to suspicious chunk centers.")
+        .defaultValue(false)
+        .build()
+    );
+
+    private final Setting<SettingColor> chunkColor = sgRender.add(new ColorSetting.Builder()
+        .name("chunk-color")
+        .description("Color for suspicious chunks.")
+        .defaultValue(new SettingColor(0, 190, 255, 255))
+        .build()
+    );
+
+    private final Map<Long, SusChunk> chunks = new HashMap<>();
+
+    public SusChunkFinder() {
+        super(SigmaboyDebugAddon.CATEGORY, "sus-chunk-finder", "Finds probable base locations using plant, amethyst, and rotated deepslate signals.");
+    }
+
+    @Override
+    public void onActivate() {
+        rescanLoadedChunks();
+    }
+
+    @Override
+    public void onDeactivate() {
+        chunks.clear();
+    }
+
+    @EventHandler
+    private void onChunkData(ChunkDataEvent event) {
+        scanChunk(event.chunk());
+    }
+
+    @EventHandler
+    private void onBlockUpdate(BlockUpdateEvent event) {
+        if (mc.level == null || event.pos == null) return;
+
+        ChunkPos chunkPos = new ChunkPos(event.pos);
+        if (!isChunkInRange(chunkPos)) return;
+
+        scanChunk(mc.level.getChunk(chunkPos.x, chunkPos.z));
+    }
+
+    private void rescanLoadedChunks() {
+        chunks.clear();
+        if (mc.level == null || mc.player == null) return;
+
+        for (ChunkAccess chunk : Utils.chunks()) {
+            if (chunk instanceof LevelChunk levelChunk && isChunkInRange(levelChunk.getPos())) {
+                scanChunk(levelChunk);
+            }
+        }
+    }
+
+    private void scanChunk(LevelChunk chunk) {
+        ChunkPos chunkPos = chunk.getPos();
+        long key = chunkPos.toLong();
+
+        if (!isChunkInRange(chunkPos)) {
+            chunks.remove(key);
+            return;
+        }
+
+        SusChunk result = new SusChunk(chunkPos);
+        int yMin = Math.max(chunk.getMinY(), Math.min(minY.get(), maxY.get()));
+        int yMax = Math.min(chunk.getMinY() + chunk.getHeight() - 1, Math.max(minY.get(), maxY.get()));
+
+        for (int x = chunkPos.getMinBlockX(); x <= chunkPos.getMaxBlockX(); x++) {
+            for (int z = chunkPos.getMinBlockZ(); z <= chunkPos.getMaxBlockZ(); z++) {
+                for (int y = yMin; y <= yMax; y++) {
+                    result.add(scoreBlock(chunk.getBlockState(new BlockPos(x, y, z)), y), y);
+                }
+            }
+        }
+
+        if (result.score >= sensitivity.get()) chunks.put(key, result);
+        else chunks.remove(key);
+    }
+
+    private boolean isChunkInRange(ChunkPos chunkPos) {
+        if (mc.player == null) return false;
+
+        int dx = Math.abs(chunkPos.x - mc.player.chunkPosition().x);
+        int dz = Math.abs(chunkPos.z - mc.player.chunkPosition().z);
+        return dx <= simulationDistance.get() && dz <= simulationDistance.get();
+    }
+
+    private int scoreBlock(BlockState state, int y) {
+        if (state == null || y < Math.min(minY.get(), maxY.get()) || y > Math.max(minY.get(), maxY.get())) return 0;
+
+        Block block = state.getBlock();
+
+        if (kelp.get() && (block == Blocks.KELP || block == Blocks.KELP_PLANT)) return 3;
+        if (caveVines.get() && (block == Blocks.CAVE_VINES || block == Blocks.CAVE_VINES_PLANT)) return 4;
+        if (vines.get() && (block == Blocks.VINE || block == Blocks.WEEPING_VINES || block == Blocks.WEEPING_VINES_PLANT || block == Blocks.TWISTING_VINES || block == Blocks.TWISTING_VINES_PLANT)) return 3;
+        if (amethyst.get() && isAmethyst(block)) return 5;
+        if (bamboo.get() && (block == Blocks.BAMBOO || block == Blocks.BAMBOO_SAPLING)) return 5;
+        if (beeNest.get() && (block == Blocks.BEE_NEST || block == Blocks.BEEHIVE)) return 10;
+        if (rotatedDeepslate.get() && isRotatedDeepslate(state, block)) return 8;
+
+        return 0;
+    }
+
+    private boolean isAmethyst(Block block) {
+        return block == Blocks.AMETHYST_CLUSTER ||
+            block == Blocks.SMALL_AMETHYST_BUD ||
+            block == Blocks.MEDIUM_AMETHYST_BUD ||
+            block == Blocks.LARGE_AMETHYST_BUD ||
+            block == Blocks.BUDDING_AMETHYST;
+    }
+
+    private boolean isRotatedDeepslate(BlockState state, Block block) {
+        return block == Blocks.DEEPSLATE &&
+            state.hasProperty(RotatedPillarBlock.AXIS) &&
+            state.getValue(RotatedPillarBlock.AXIS) != Direction.Axis.Y;
+    }
+
+    @EventHandler
+    private void onRender(Render3DEvent event) {
+        if (mc.player == null) return;
+
+        Color side = new Color(chunkColor.get());
+        Color line = new Color(chunkColor.get());
+        side.a = alpha.get();
+        line.a = 255;
+
+        chunks.entrySet().removeIf(entry -> !isChunkInRange(entry.getValue().pos));
+
+        for (SusChunk chunk : chunks.values()) {
+            AABB box = chunk.toBox();
+            event.renderer.box(box, side, line, shapeMode.get(), 0);
+
+            if (tracers.get()) {
+                event.renderer.line(
+                    mc.player.getX(), mc.player.getEyeY(), mc.player.getZ(),
+                    chunk.centerX(), chunk.centerY(), chunk.centerZ(),
+                    line
+                );
+            }
+        }
+    }
+
+    @Override
+    public String getInfoString() {
+        return Integer.toString(chunks.size());
+    }
+
+    private static class SusChunk {
+        final ChunkPos pos;
+        int score;
+        int minSignalY = Integer.MAX_VALUE;
+        int maxSignalY = Integer.MIN_VALUE;
+
+        SusChunk(ChunkPos pos) {
+            this.pos = pos;
+        }
+
+        void add(int value, int y) {
+            if (value <= 0) return;
+
+            score += value;
+            minSignalY = Math.min(minSignalY, y);
+            maxSignalY = Math.max(maxSignalY, y);
+        }
+
+        AABB toBox() {
+            int y1 = minSignalY == Integer.MAX_VALUE ? -64 : minSignalY - 2;
+            int y2 = maxSignalY == Integer.MIN_VALUE ? 320 : maxSignalY + 3;
+
+            return new AABB(
+                pos.getMinBlockX(), y1, pos.getMinBlockZ(),
+                pos.getMaxBlockX() + 1, y2, pos.getMaxBlockZ() + 1
+            );
+        }
+
+        double centerX() {
+            return pos.getMiddleBlockX();
+        }
+
+        double centerY() {
+            return (minSignalY + maxSignalY) * 0.5;
+        }
+
+        double centerZ() {
+            return pos.getMiddleBlockZ();
+        }
+    }
+}

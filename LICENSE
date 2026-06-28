@@ -1,0 +1,364 @@
+package com.danimarca17.sigmaboydebug.modules;
+
+import com.danimarca17.sigmaboydebug.SigmaboyDebugAddon;
+import meteordevelopment.meteorclient.events.render.Render3DEvent;
+import meteordevelopment.meteorclient.events.world.BlockUpdateEvent;
+import meteordevelopment.meteorclient.events.world.ChunkDataEvent;
+import meteordevelopment.meteorclient.renderer.ShapeMode;
+import meteordevelopment.meteorclient.settings.BoolSetting;
+import meteordevelopment.meteorclient.settings.ColorSetting;
+import meteordevelopment.meteorclient.settings.EnumSetting;
+import meteordevelopment.meteorclient.settings.IntSetting;
+import meteordevelopment.meteorclient.settings.Setting;
+import meteordevelopment.meteorclient.settings.SettingGroup;
+import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.utils.Utils;
+import meteordevelopment.meteorclient.utils.render.color.Color;
+import meteordevelopment.meteorclient.utils.render.color.SettingColor;
+import meteordevelopment.orbit.EventHandler;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.AABB;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public class SusAmethystClusterFinder extends Module {
+    private final SettingGroup sgScan = settings.createGroup("Scan");
+    private final SettingGroup sgDetection = settings.createGroup("Detection");
+    private final SettingGroup sgRender = settings.createGroup("Render");
+
+    private final Setting<Integer> minY = sgScan.add(new IntSetting.Builder()
+        .name("min-y")
+        .description("Minimum Y level to scan.")
+        .defaultValue(-64)
+        .range(-64, 320)
+        .sliderRange(-64, 128)
+        .build()
+    );
+
+    private final Setting<Integer> maxY = sgScan.add(new IntSetting.Builder()
+        .name("max-y")
+        .description("Maximum Y level to scan.")
+        .defaultValue(128)
+        .range(-64, 320)
+        .sliderRange(-64, 320)
+        .build()
+    );
+
+    private final Setting<Boolean> includeBuds = sgScan.add(new BoolSetting.Builder()
+        .name("include-buds")
+        .description("Counts small, medium, and large amethyst buds.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Integer> clusterRadius = sgDetection.add(new IntSetting.Builder()
+        .name("cluster-radius")
+        .description("Maximum block distance between nearby amethyst blocks in the same suspicious group.")
+        .defaultValue(26)
+        .range(8, 96)
+        .sliderRange(12, 64)
+        .build()
+    );
+
+    private final Setting<Integer> minClusterCount = sgDetection.add(new IntSetting.Builder()
+        .name("min-clusters")
+        .description("Minimum amethyst blocks required to mark an area as suspicious.")
+        .defaultValue(14)
+        .range(3, 80)
+        .sliderRange(5, 40)
+        .build()
+    );
+
+    private final Setting<Integer> minSpread = sgDetection.add(new IntSetting.Builder()
+        .name("min-spread")
+        .description("Minimum horizontal spread required before rendering a suspicious area.")
+        .defaultValue(8)
+        .range(0, 64)
+        .sliderRange(0, 32)
+        .build()
+    );
+
+    private final Setting<Integer> boxPadding = sgRender.add(new IntSetting.Builder()
+        .name("box-padding")
+        .description("Extra blocks added around suspicious area boxes.")
+        .defaultValue(8)
+        .range(0, 64)
+        .sliderRange(0, 32)
+        .build()
+    );
+
+    private final Setting<ShapeMode> shapeMode = sgRender.add(new EnumSetting.Builder<ShapeMode>()
+        .name("shape-mode")
+        .description("How suspicious area boxes are rendered.")
+        .defaultValue(ShapeMode.Both)
+        .build()
+    );
+
+    private final Setting<Boolean> renderClusters = sgRender.add(new BoolSetting.Builder()
+        .name("render-clusters")
+        .description("Also renders the individual amethyst blocks used for detection.")
+        .defaultValue(false)
+        .build()
+    );
+
+    private final Setting<Boolean> tracers = sgRender.add(new BoolSetting.Builder()
+        .name("tracers")
+        .description("Draws tracers to suspicious area centers.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<SettingColor> areaColor = sgRender.add(new ColorSetting.Builder()
+        .name("area-color")
+        .description("Color for suspicious area boxes.")
+        .defaultValue(new SettingColor(255, 45, 20, 95))
+        .build()
+    );
+
+    private final Setting<SettingColor> clusterColor = sgRender.add(new ColorSetting.Builder()
+        .name("cluster-color")
+        .description("Color for individual amethyst blocks.")
+        .visible(renderClusters::get)
+        .defaultValue(new SettingColor(170, 70, 255, 80))
+        .build()
+    );
+
+    private final Map<Long, Set<BlockPos>> clustersByChunk = new HashMap<>();
+    private final Set<BlockPos> clusters = new HashSet<>();
+    private final List<SuspiciousArea> suspiciousAreas = new ArrayList<>();
+
+    public SusAmethystClusterFinder() {
+        super(SigmaboyDebugAddon.CATEGORY, "sus-amethyst-cluster-finder", "Finds dense amethyst cluster groups that may indicate an underground base.");
+    }
+
+    @Override
+    public void onActivate() {
+        rescanLoadedChunks();
+    }
+
+    @Override
+    public void onDeactivate() {
+        clustersByChunk.clear();
+        clusters.clear();
+        suspiciousAreas.clear();
+    }
+
+    @EventHandler
+    private void onChunkData(ChunkDataEvent event) {
+        scanChunk(event.chunk());
+        rebuildSuspiciousAreas();
+    }
+
+    @EventHandler
+    private void onBlockUpdate(BlockUpdateEvent event) {
+        long chunkKey = ChunkPos.asLong(event.pos);
+        Set<BlockPos> chunkClusters = clustersByChunk.computeIfAbsent(chunkKey, key -> new HashSet<>());
+
+        if (isAmethystTarget(event.newState, event.pos.getY())) {
+            BlockPos immutablePos = event.pos.immutable();
+            chunkClusters.add(immutablePos);
+            clusters.add(immutablePos);
+        } else {
+            chunkClusters.remove(event.pos);
+            clusters.remove(event.pos);
+        }
+
+        if (chunkClusters.isEmpty()) clustersByChunk.remove(chunkKey);
+        rebuildSuspiciousAreas();
+    }
+
+    private void rescanLoadedChunks() {
+        clustersByChunk.clear();
+        clusters.clear();
+        suspiciousAreas.clear();
+
+        if (mc.level == null) return;
+
+        for (ChunkAccess chunk : Utils.chunks()) {
+            if (chunk instanceof LevelChunk levelChunk) scanChunk(levelChunk);
+        }
+
+        rebuildSuspiciousAreas();
+    }
+
+    private void scanChunk(LevelChunk chunk) {
+        ChunkPos chunkPos = chunk.getPos();
+        Set<BlockPos> chunkClusters = new HashSet<>();
+
+        int yMin = Math.max(chunk.getMinY(), Math.min(minY.get(), maxY.get()));
+        int yMax = Math.min(chunk.getMinY() + chunk.getHeight() - 1, Math.max(minY.get(), maxY.get()));
+
+        for (int x = chunkPos.getMinBlockX(); x <= chunkPos.getMaxBlockX(); x++) {
+            for (int z = chunkPos.getMinBlockZ(); z <= chunkPos.getMaxBlockZ(); z++) {
+                for (int y = yMin; y <= yMax; y++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    if (isAmethystTarget(chunk.getBlockState(pos), y)) chunkClusters.add(pos);
+                }
+            }
+        }
+
+        long chunkKey = chunkPos.toLong();
+        Set<BlockPos> oldClusters = clustersByChunk.remove(chunkKey);
+        if (oldClusters != null) clusters.removeAll(oldClusters);
+
+        if (!chunkClusters.isEmpty()) {
+            clustersByChunk.put(chunkKey, chunkClusters);
+            clusters.addAll(chunkClusters);
+        }
+    }
+
+    private boolean isAmethystTarget(BlockState state, int y) {
+        if (state == null || y < Math.min(minY.get(), maxY.get()) || y > Math.max(minY.get(), maxY.get())) return false;
+
+        Block block = state.getBlock();
+        if (block == Blocks.AMETHYST_CLUSTER) return true;
+
+        return includeBuds.get() && (
+            block == Blocks.SMALL_AMETHYST_BUD ||
+            block == Blocks.MEDIUM_AMETHYST_BUD ||
+            block == Blocks.LARGE_AMETHYST_BUD
+        );
+    }
+
+    private void rebuildSuspiciousAreas() {
+        suspiciousAreas.clear();
+        if (clusters.isEmpty()) return;
+
+        List<BlockPos> all = new ArrayList<>(clusters);
+        Set<BlockPos> visited = new HashSet<>();
+        int radiusSq = clusterRadius.get() * clusterRadius.get();
+
+        for (BlockPos start : all) {
+            if (visited.contains(start)) continue;
+
+            List<BlockPos> group = new ArrayList<>();
+            ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+
+            visited.add(start);
+            queue.add(start);
+
+            while (!queue.isEmpty()) {
+                BlockPos current = queue.removeFirst();
+                group.add(current);
+
+                for (BlockPos candidate : all) {
+                    if (visited.contains(candidate)) continue;
+                    if (horizontalDistanceSq(current, candidate) > radiusSq) continue;
+
+                    visited.add(candidate);
+                    queue.add(candidate);
+                }
+            }
+
+            SuspiciousArea area = SuspiciousArea.from(group, boxPadding.get());
+            if (area.count >= minClusterCount.get() && area.horizontalSpread() >= minSpread.get()) {
+                suspiciousAreas.add(area);
+            }
+        }
+    }
+
+    private int horizontalDistanceSq(BlockPos a, BlockPos b) {
+        int dx = a.getX() - b.getX();
+        int dz = a.getZ() - b.getZ();
+        return dx * dx + dz * dz;
+    }
+
+    @EventHandler
+    private void onRender(Render3DEvent event) {
+        if (mc.player == null || mc.level == null) return;
+
+        if (renderClusters.get()) {
+            Color clusterSide = new Color(clusterColor.get());
+            Color clusterLine = new Color(clusterColor.get());
+            clusterSide.a = Math.min(clusterSide.a, 70);
+
+            for (BlockPos pos : clusters) {
+                event.renderer.box(pos, clusterSide, clusterLine, ShapeMode.Both, 0);
+            }
+        }
+
+        Color side = new Color(areaColor.get());
+        Color line = new Color(areaColor.get());
+        line.a = 255;
+
+        for (SuspiciousArea area : suspiciousAreas) {
+            event.renderer.box(area.box, side, line, shapeMode.get(), 0);
+
+            if (tracers.get()) {
+                event.renderer.line(
+                    mc.player.getX(), mc.player.getEyeY(), mc.player.getZ(),
+                    area.centerX(), area.centerY(), area.centerZ(),
+                    line
+                );
+            }
+        }
+    }
+
+    @Override
+    public String getInfoString() {
+        return suspiciousAreas.size() + " areas";
+    }
+
+    private static class SuspiciousArea {
+        final AABB box;
+        final int count;
+
+        private SuspiciousArea(AABB box, int count) {
+            this.box = box;
+            this.count = count;
+        }
+
+        static SuspiciousArea from(List<BlockPos> positions, int padding) {
+            int minX = Integer.MAX_VALUE;
+            int minY = Integer.MAX_VALUE;
+            int minZ = Integer.MAX_VALUE;
+            int maxX = Integer.MIN_VALUE;
+            int maxY = Integer.MIN_VALUE;
+            int maxZ = Integer.MIN_VALUE;
+
+            for (BlockPos pos : positions) {
+                minX = Math.min(minX, pos.getX());
+                minY = Math.min(minY, pos.getY());
+                minZ = Math.min(minZ, pos.getZ());
+                maxX = Math.max(maxX, pos.getX());
+                maxY = Math.max(maxY, pos.getY());
+                maxZ = Math.max(maxZ, pos.getZ());
+            }
+
+            AABB box = new AABB(
+                minX - padding, minY - 1, minZ - padding,
+                maxX + padding + 1, maxY + 2, maxZ + padding + 1
+            );
+
+            return new SuspiciousArea(box, positions.size());
+        }
+
+        int horizontalSpread() {
+            return (int) Math.max(box.getXsize(), box.getZsize());
+        }
+
+        double centerX() {
+            return (box.minX + box.maxX) * 0.5;
+        }
+
+        double centerY() {
+            return (box.minY + box.maxY) * 0.5;
+        }
+
+        double centerZ() {
+            return (box.minZ + box.maxZ) * 0.5;
+        }
+    }
+}
